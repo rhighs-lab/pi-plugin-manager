@@ -21,6 +21,7 @@ import {
   searchCatalog,
   installPackageAsync,
   removePackageAsync,
+  preservePackageMetadata,
   resolveInstalledVersion,
   fetchPackageDetails,
   getCachedDescription,
@@ -528,12 +529,13 @@ export class ManagerUI {
     const spinner = this.#startSpinner(`Removing ${pkg.name}`);
 
     try {
-      await removePackageAsync(pkg.source);
+      await removePackageAsync(pkg);
       clearInterval(spinner);
       this.removingSource = "";
-      this.installedPkgs = this.installedPkgs.filter(
-        (p) => p.source !== pkg.source,
-      );
+      this.installedPkgs = preservePackageMetadata({
+        fresh: loadPackages(),
+        previous: this.installedPkgs,
+      });
       this.installedList = this.#buildInstalledList();
       this.statusIcon = "✓";
       this.statusMsg = `Removed ${pkg.name}`;

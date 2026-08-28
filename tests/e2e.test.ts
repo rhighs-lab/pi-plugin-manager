@@ -709,6 +709,7 @@ describe("spinner state", () => {
 function makePkg(overrides: Partial<Package> = {}): Package {
   return {
     source: overrides.source ?? "npm:test",
+    scope: overrides.scope ?? "global",
     type: overrides.type ?? "npm",
     name: overrides.name ?? "test-pkg",
     version: overrides.version,

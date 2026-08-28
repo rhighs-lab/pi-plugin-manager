@@ -3,7 +3,12 @@
  */
 
 import { describe, expect, test } from "bun:test";
-import { parseSource, resolveInstalledVersion } from "../extensions/packages";
+import {
+  mergePackageEntries,
+  parseSource,
+  preservePackageMetadata,
+  resolveInstalledVersion,
+} from "../extensions/packages";
 import type { Package } from "../extensions/types";
 
 // ── parseSource ─────────────────────────────────────────────────────────────
@@ -121,6 +126,58 @@ describe("loadPackages-like processing", () => {
   test("filters undefined", () => {
     const pkgs = processEntries(["", "npm:ok"]);
     expect(pkgs.length).toBe(1);
+  });
+
+  test("keeps scope attached when duplicate global sources are overridden", () => {
+    const pkgs = mergePackageEntries({
+      global: ["npm:duplicate", "npm:duplicate"],
+      project: ["npm:duplicate"],
+    });
+
+    expect(pkgs.map((pkg) => pkg.scope)).toEqual(["project", "global"]);
+  });
+
+  test("restores the global package after its project override is removed", () => {
+    const before = mergePackageEntries({
+      global: ["npm:shared"],
+      project: ["npm:shared"],
+    });
+    const after = mergePackageEntries({
+      global: ["npm:shared"],
+      project: [],
+    });
+
+    expect(before.map((pkg) => pkg.scope)).toEqual(["project"]);
+    expect(after.map((pkg) => pkg.scope)).toEqual(["global"]);
+  });
+
+  test("preserves update metadata when the global fallback replaces a project override", () => {
+    const previous = mergePackageEntries({
+      global: ["npm:shared"],
+      project: ["npm:shared"],
+    }).map((pkg) => ({
+      ...pkg,
+      description: "Shared package",
+      hasUpdate: true,
+      latestVersion: "2.0.0",
+    }));
+    const fresh = mergePackageEntries({
+      global: ["npm:shared"],
+      project: [],
+    });
+
+    expect(preservePackageMetadata({ fresh, previous })).toEqual([
+      {
+        source: "npm:shared",
+        scope: "global",
+        type: "npm",
+        name: "shared",
+        version: undefined,
+        description: "Shared package",
+        hasUpdate: true,
+        latestVersion: "2.0.0",
+      },
+    ]);
   });
 });
 
@@ -288,6 +345,7 @@ describe("searchCatalog URL", () => {
 function makePkg(overrides: Partial<Package> = {}): Package {
   return {
     source: overrides.source ?? "npm:test",
+    scope: overrides.scope ?? "global",
     type: overrides.type ?? "npm",
     name: overrides.name ?? "test-pkg",
     version: overrides.version,

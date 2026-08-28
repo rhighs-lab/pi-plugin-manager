@@ -3,6 +3,10 @@
  */
 
 import { describe, expect, test } from "bun:test";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, join, resolve } from "node:path";
+import { buildRemoveArgs, removePackageAsync } from "../extensions/packages";
 import type { Package } from "../extensions/types";
 
 // ── Update detection logic ──────────────────────────────────────────────────
@@ -129,6 +133,83 @@ describe("install/remove source construction", () => {
   });
 });
 
+describe("remove command arguments", () => {
+  const cwd = join(process.cwd(), "test-project");
+  const agentDir = join(process.cwd(), "test-home", ".pi", "agent");
+
+  test("resolves a global local-package source from the agent directory", () => {
+    const pkg = {
+      ...makePkg({ source: "../../repos/designkit/packages/a2ui", type: "local", name: "a2ui" }),
+      scope: "global" as const,
+    };
+
+    expect(buildRemoveArgs(pkg, { cwd, agentDir })).toEqual([
+      "remove",
+      resolve(agentDir, pkg.source),
+    ]);
+  });
+
+  test("resolves a project local-package source from .pi and selects local settings", () => {
+    const pkg = {
+      ...makePkg({ source: "../packages/a2ui", type: "local", name: "a2ui" }),
+      scope: "project" as const,
+    };
+
+    expect(buildRemoveArgs(pkg, { cwd, agentDir })).toEqual([
+      "remove",
+      resolve(cwd, ".pi", pkg.source),
+      "--local",
+    ]);
+  });
+
+  test("selects project settings for non-local packages without changing the source", () => {
+    const pkg = {
+      ...makePkg({ source: "npm:example", type: "npm", name: "example" }),
+      scope: "project" as const,
+    };
+
+    expect(buildRemoveArgs(pkg, { cwd, agentDir })).toEqual(["remove", "npm:example", "--local"]);
+  });
+
+  test("passes a local path with spaces as one CLI argument", async () => {
+    if (process.platform === "win32") return;
+
+    const root = mkdtempSync(join(tmpdir(), "pi-plugin-manager-"));
+    const binDir = join(root, "bin");
+    const logFile = join(root, "args.log");
+    const fakePi = join(binDir, "pi");
+    const packagePath = join(root, "package with spaces");
+    mkdirSync(binDir);
+    writeFileSync(
+      fakePi,
+      '#!/bin/sh\nprintf \'%s\\n\' "$#" "$@" > "$PI_PLUGIN_MANAGER_ARGS_LOG"\n',
+    );
+    chmodSync(fakePi, 0o755);
+
+    const previousPath = process.env.PATH;
+    const previousLog = process.env.PI_PLUGIN_MANAGER_ARGS_LOG;
+    process.env.PATH = `${binDir}${delimiter}${previousPath ?? ""}`;
+    process.env.PI_PLUGIN_MANAGER_ARGS_LOG = logFile;
+
+    try {
+      await removePackageAsync(
+        makePkg({ source: packagePath, type: "local", name: "package with spaces" }),
+      );
+      expect(readFileSync(logFile, "utf8").trim().split("\n")).toEqual([
+        "2",
+        "remove",
+        packagePath,
+      ]);
+    } finally {
+      if (previousPath === undefined) delete process.env.PATH;
+      else process.env.PATH = previousPath;
+      if (previousLog === undefined) delete process.env.PI_PLUGIN_MANAGER_ARGS_LOG;
+      else process.env.PI_PLUGIN_MANAGER_ARGS_LOG = previousLog;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
 // ── Newly installed package display ─────────────────────────────────────────
 
 describe("post-update display", () => {
@@ -158,6 +239,7 @@ describe("post-update display", () => {
 function makePkg(overrides: Partial<Package> = {}): Package {
   return {
     source: overrides.source ?? "npm:test",
+    scope: overrides.scope ?? "global",
     type: overrides.type ?? "npm",
     name: overrides.name ?? "test-pkg",
     version: overrides.version,

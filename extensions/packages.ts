@@ -7,11 +7,12 @@
  @module pi-plugin-manager/packages
  */
 
-import { execSync, spawn } from "node:child_process";
+import { execSync } from "node:child_process";
+import spawn from "cross-spawn";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
-import type { Package, PackageDetails, SearchResult } from "./types";
+import { join, resolve } from "node:path";
+import type { Package, PackageDetails, PackageScope, SearchResult } from "./types";
 
 // ── Paths ───────────────────────────────────────────────────────────────────
 
@@ -81,93 +82,123 @@ export function getCachedDescription(name: string): string | undefined {
 
 // ── Package loading ─────────────────────────────────────────────────────────
 
-/** Merge packages from both global and project settings. Pi merges settings, so we must too. */
-export function loadPackages(): Package[] {
-  const rawEntries: unknown[] = [];
-  const seen = new Set<string>();
+type ScopedPackageEntry = {
+  entry: unknown;
+  scope: PackageScope;
+};
 
-  // 1. Global packages first
-  if (existsSync(GLOBAL_SETTINGS)) {
-    try {
-      const global = JSON.parse(readFileSync(GLOBAL_SETTINGS, "utf8")).packages ?? [];
-      for (const entry of global) {
-        rawEntries.push(entry);
-        const key =
-          typeof entry === "string" ? entry : ((entry as { source?: string }).source ?? "");
-        if (key) seen.add(key);
-      }
-    } catch {
-      /* */
-    }
+function getEntrySource(entry: unknown): string {
+  if (typeof entry === "string") {
+    return entry;
   }
 
-  // 2. Project packages override global (dedup by source string)
-  const proj = join(process.cwd(), ".pi", "settings.json");
-  if (existsSync(proj)) {
-    try {
-      const project = JSON.parse(readFileSync(proj, "utf8")).packages ?? [];
-      for (const entry of project) {
-        const key =
-          typeof entry === "string" ? entry : ((entry as { source?: string }).source ?? "");
-        // Project entry replaces global entry with same source
-        if (key && seen.has(key)) {
-          const idx = rawEntries.findIndex(
-            (e) => (typeof e === "string" ? e : ((e as { source?: string }).source ?? "")) === key,
-          );
-          if (idx >= 0) rawEntries[idx] = entry;
-        } else {
-          rawEntries.push(entry);
-          if (key) seen.add(key);
-        }
-      }
-    } catch {
-      /* */
+  if (typeof entry === "object" && entry !== null && "source" in entry) {
+    return (entry as { source?: string }).source ?? "";
+  }
+
+  return "";
+}
+
+/** Merge global and project entries while keeping each entry's settings scope attached. */
+export function mergePackageEntries(entriesByScope: {
+  global: unknown[];
+  project: unknown[];
+}): Package[] {
+  const entries: ScopedPackageEntry[] = [];
+  const seen = new Set<string>();
+
+  for (const entry of entriesByScope.global) {
+    entries.push({ entry, scope: "global" });
+    const key = getEntrySource(entry);
+    if (key) seen.add(key);
+  }
+
+  for (const entry of entriesByScope.project) {
+    const key = getEntrySource(entry);
+    if (key && seen.has(key)) {
+      const idx = entries.findIndex(({ entry: existing }) => getEntrySource(existing) === key);
+      if (idx >= 0) entries[idx] = { entry, scope: "project" };
+    } else {
+      entries.push({ entry, scope: "project" });
+      if (key) seen.add(key);
     }
   }
 
   const result: Package[] = [];
-  for (const entry of rawEntries) {
-    if (typeof entry === "string") {
-      const parsed = parseSource(entry);
-      if (parsed) result.push(parsed);
-    } else if (typeof entry === "object" && entry !== null && "source" in entry) {
-      const parsed = parseSource((entry as { source: string }).source);
-      if (parsed) result.push(parsed);
-    }
+  for (const { entry, scope } of entries) {
+    const parsed = parseSource(getEntrySource(entry), scope);
+    if (parsed) result.push(parsed);
   }
 
   return result;
 }
 
+/** Preserve display/update metadata while replacing package identity fields from fresh settings. */
+export function preservePackageMetadata(packages: {
+  fresh: Package[];
+  previous: Package[];
+}): Package[] {
+  const previousBySource = new Map(packages.previous.map((pkg) => [pkg.source, pkg]));
+  return packages.fresh.map((pkg) => ({ ...previousBySource.get(pkg.source), ...pkg }));
+}
+
+/** Merge packages from both global and project settings. Pi merges settings, so we must too. */
+export function loadPackages(): Package[] {
+  let globalEntries: unknown[] = [];
+  if (existsSync(GLOBAL_SETTINGS)) {
+    try {
+      const packages = JSON.parse(readFileSync(GLOBAL_SETTINGS, "utf8")).packages;
+      if (Array.isArray(packages)) globalEntries = packages;
+    } catch {
+      /* */
+    }
+  }
+
+  let projectEntries: unknown[] = [];
+  const projectSettings = join(process.cwd(), ".pi", "settings.json");
+  if (existsSync(projectSettings)) {
+    try {
+      const packages = JSON.parse(readFileSync(projectSettings, "utf8")).packages;
+      if (Array.isArray(packages)) projectEntries = packages;
+    } catch {
+      /* */
+    }
+  }
+
+  return mergePackageEntries({ global: globalEntries, project: projectEntries });
+}
+
 /** Parse a package source string into a structured Package object. */
-export function parseSource(raw: string): Package | undefined {
+export function parseSource(raw: string, packageScope?: PackageScope): Package | undefined {
   if (!raw) {
     return;
   }
 
+  const scope = packageScope ?? "global";
   if (raw.startsWith("npm:")) {
-    return parseNpm(raw);
+    return parseNpm(raw, scope);
   }
 
   if (raw.startsWith("git:") || /^(https?|ssh|git):\/\//.test(raw)) {
-    return parseGit(raw);
+    return parseGit(raw, scope);
   }
 
-  return parseLocal(raw);
+  return parseLocal(raw, scope);
 }
 
-function parseNpm(raw: string): Package {
+function parseNpm(raw: string, scope: PackageScope): Package {
   const rest = raw.slice(4);
   const atIdx = rest.lastIndexOf("@");
   return {
     source: raw,
+    scope,
     type: "npm",
     name: atIdx > 0 ? rest.slice(0, atIdx) : rest,
     version: atIdx > 0 ? rest.slice(atIdx + 1) : undefined,
   };
 }
 
-function parseGit(raw: string): Package {
+function parseGit(raw: string, scope: PackageScope): Package {
   let url = raw.startsWith("git:") ? raw.slice(4) : raw;
   const atIdx = url.lastIndexOf("@");
   const ver = atIdx > 0 ? url.slice(atIdx + 1) : undefined;
@@ -180,12 +211,12 @@ function parseGit(raw: string): Package {
       .split("/")
       .pop()
       ?.replace(/\.git$/, "") ?? url;
-  return { source: raw, type: "git", name, version: ver };
+  return { source: raw, scope, type: "git", name, version: ver };
 }
 
-function parseLocal(raw: string): Package {
+function parseLocal(raw: string, scope: PackageScope): Package {
   const name = raw.split(/[/\\]/).pop() ?? raw;
-  return { source: raw, type: "local", name };
+  return { source: raw, scope, type: "local", name };
 }
 
 // ── Version resolution ──────────────────────────────────────────────────────
@@ -261,7 +292,7 @@ export async function checkNpmUpdates(pkgs: Package[]): Promise<void> {
           p.latestVersion = cached.version;
           p.description = cached.description;
           p.hasUpdate = hasUpdate(effectiveVersion(p), cached.version);
-          return;
+          return undefined;
         }
 
         const resp = await fetch(
@@ -269,7 +300,7 @@ export async function checkNpmUpdates(pkgs: Package[]): Promise<void> {
           { signal: AbortSignal.timeout(5000) },
         );
         if (!resp.ok) {
-          return;
+          return undefined;
         }
 
         const data = (await resp.json()) as {
@@ -285,6 +316,7 @@ export async function checkNpmUpdates(pkgs: Package[]): Promise<void> {
           description: data.description ?? "",
         });
         dirty = true;
+        return undefined;
       }),
   );
   if (dirty) {
@@ -408,7 +440,7 @@ async function spawnPi(args: string[], timeout = 120_000): Promise<string> {
     const child = spawn("pi", args, {
       stdio: ["ignore", "pipe", "pipe"],
       timeout,
-      shell: true,
+      shell: false,
     });
     let stdout = "";
     let stderr = "";
@@ -434,9 +466,28 @@ export async function installPackageAsync(source: string): Promise<string> {
   return spawnPi(["install", source]);
 }
 
+type RemoveCommandPaths = {
+  cwd?: string;
+  agentDir?: string;
+};
+
+/** Build CLI arguments that preserve the package's settings scope and local-path base. */
+export function buildRemoveArgs(pkg: Package, paths: RemoveCommandPaths = {}): string[] {
+  const cwd = paths.cwd ?? process.cwd();
+  const agentDir = paths.agentDir ?? AGENT_DIR;
+  const baseDir = pkg.scope === "project" ? join(cwd, ".pi") : agentDir;
+  const source = pkg.type === "local" ? resolve(baseDir, pkg.source) : pkg.source;
+  const args = ["remove", source];
+  if (pkg.scope === "project") {
+    args.push("--local");
+  }
+
+  return args;
+}
+
 /** Remove a package asynchronously via spawn. */
-export async function removePackageAsync(source: string): Promise<string> {
-  return spawnPi(["remove", source], 60_000);
+export async function removePackageAsync(pkg: Package): Promise<string> {
+  return spawnPi(buildRemoveArgs(pkg), 60_000);
 }
 
 // ── Package details ─────────────────────────────────────────────────────────
@@ -487,5 +538,7 @@ export async function fetchPackageDetails(
       downloads,
       publishDate: data.time?.modified,
     };
-  } catch {}
+  } catch {
+    return;
+  }
 }

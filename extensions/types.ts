@@ -7,9 +7,11 @@
 // ── Package types ───────────────────────────────────────────────────────────
 
 export type PackageSource = "npm" | "git" | "local";
+export type PackageScope = "global" | "project";
 
 export type Package = {
   source: string;
+  scope: PackageScope;
   type: PackageSource;
   name: string;
   version?: string;
